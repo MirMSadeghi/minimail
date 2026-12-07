@@ -4,6 +4,8 @@ import os
 import sqlite3
 import threading
 import hmac
+from dataclasses import dataclass
+from typing import ClassVar
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -38,67 +40,174 @@ def attachments(attachments):
     return json.dumps(items, sort_keys=True, separators=(",", ":"))
 
 
-class Storage:
+class Model:
+    """
+    Base class for User and Message: holds the one shared DB.
 
-    # init db if not already
-    def __init__(self, path):
+    Set it once at startup, before using any model:
+        Model.initialize("data/a.test.db")
+    ClassVar means it belongs to the class, not to each object, so every
+    User and Message shares the same connection and lock.
+    """
+    db: ClassVar[sqlite3.Connection]
+    lock: ClassVar[threading.Lock]
+
+    @classmethod
+    def initialize(cls, path):
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        
-        # One shared connection, used from many threads, guarded by a lock.
-        self._db = sqlite3.connect(path, check_same_thread=False)
-        self._lock = threading.Lock()
-        with self._lock, self._db:
-            self._db.executescript(SCHEMA)
+        Model.db = sqlite3.connect(path, check_same_thread=False)
+        Model.db.execute("PRAGMA foreign_keys = ON")  # SQLite ignores REFERENCES unless this is on, per connection
+        Model.lock = threading.Lock()
+        with Model.lock, Model.db:
+            Model.db.executescript(SCHEMA)
 
 
-    def create_user(self, username, password):
+
+@dataclass
+class User(Model):
+    id: int
+    username: str
+
+    @classmethod
+    def create(cls, username, password):
         salt = os.urandom(16)
         hashed = pbkd_hash(password, salt)
-
+        
         try:
-            with self._lock, self._db:
-                self._db.execute(
+            with Model.lock, Model.db:
+                result = Model.db.execute(
                     "INSERT INTO users (username, password, salt) VALUES (?, ?, ?)", (username, hashed, salt)  # use placeholders to avoid SQL injection
                 )
-                return True
+            assert result.lastrowid is not None
+            return cls(id=result.lastrowid, username=username)
         except sqlite3.IntegrityError:
-            return False
+            return None
 
-
-    def authenticate_user(self, username, password):
-        with self._lock, self._db:
-            row = self._db.execute(
-                "SELECT password, salt FROM users WHERE username = ?", (username,)
+    @classmethod
+    def authenticate_user(cls, username, password):
+        """Returns the User if the password is right, otherwise None."""
+        with Model.lock, Model.db:
+            row = Model.db.execute(
+                "SELECT id, password, salt FROM users WHERE username = ?", (username,)
             ).fetchone()
-        
+
         if row is None:
-            return False
+            return None
 
-        stored_hash, salt = row
-        return hmac.compare_digest(stored_hash, pbkd_hash(password, salt))
+        user_id, stored_hash, salt = row
+        if hmac.compare_digest(stored_hash, pbkd_hash(password, salt)):
+            return cls(id=user_id, username=username)
+        return None
 
-
-    def store_message(self, msg_id, sender, recipient, owner_id, subject, body, attachments_list):
+    
+    def list_mail(self):
+        with Model.lock, Model.db:
+            rows = Model.db.execute(
+                "SELECT id, sender, recipient, subject, is_read FROM messages WHERE owner = ? AND deleted = 0", (self.id,)
+            ).fetchall()
         
+        return [
+            {
+                "id": row[0],
+                "sender": row[1],
+                "recipient": row[2],
+                "subject": row[3],
+                "is_read": bool(row[4])
+            }
+            for row in rows
+        ]
+        
+
+@dataclass
+class Message(Model):
+    id: str
+    sender: str
+    recipient: str
+    owner: int
+    subject: str
+    body: str
+    attachments: list
+    is_read: bool = False
+    deleted: bool = False
+
+    COLUMNS: ClassVar[str] = "id, sender, recipient, owner, subject, body, attachments, is_read, deleted"
+
+    @classmethod
+    def from_row(cls, row):
+        # row must be selected in COLUMNS order
+        return cls(
+            id=row[0],
+            sender=row[1],
+            recipient=row[2],
+            owner=row[3],
+            subject=row[4],
+            body=row[5],
+            attachments=json.loads(row[6]),
+            is_read=bool(row[7]),
+            deleted=bool(row[8]),
+        )
+
+    @classmethod
+    def store(cls, msg_id, sender, recipient, owner_id, subject, body, attachments_list):
+        """
+        Returns (status, message):
+            ("stored", Message)     new message saved
+            ("duplicate", Message)  same id and same content already saved; the saved copy
+            ("conflict", None)      same id but different content
+        """
         attachments_str = attachments(attachments_list)
-        
-        with self._lock, self._db:
 
-            # search if message with same id already exists
-            row = self._db.execute(
-                "SELECT * FROM messages WHERE id = ?", (msg_id,)
+        with Model.lock, Model.db:
+            row = Model.db.execute(
+                f"SELECT {cls.COLUMNS} FROM messages WHERE id = ?", (msg_id,)
             ).fetchone()
 
             if row is not None:
                 if row[1] == sender and row[2] == recipient and row[3] == owner_id and row[4] == subject and row[5] == body and row[6] == attachments_str:
-                    return "duplicate"  # message already exists with the same content
+                    return cls.from_row(row)
                 else:
-                    return "conflict"  # message ID exists but content differs
-            
+                    return None
             else:
-                self._db.execute(
+                Model.db.execute(
                     "INSERT INTO messages (id, sender, recipient, owner, subject, body, attachments) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (msg_id, sender, recipient, owner_id, subject, body, attachments_str)
                 )
-                return "stored"  # new message stored successfully
+                return cls(
+                    id=msg_id,
+                    sender=sender,
+                    recipient=recipient,
+                    owner=owner_id,
+                    subject=subject,
+                    body=body,
+                    attachments=json.loads(attachments_str),
+                )
 
+
+    @classmethod
+    def fetch(cls, owner_id, msg_id):
+        """Returns the Message (is_read is its state before this fetch), or None."""
+        with Model.lock, Model.db:
+            row = Model.db.execute(
+                f"SELECT {cls.COLUMNS} FROM messages WHERE owner = ? AND id = ? AND deleted = 0", (owner_id, msg_id)
+            ).fetchone()
+            if row is None:
+                return None
+            Model.db.execute(   # mark the message as read
+                "UPDATE messages SET is_read = 1 WHERE owner = ? AND id = ?", (owner_id, msg_id)
+            )
+
+        return cls.from_row(row)
+
+
+    def delete(self):
+        with Model.lock, Model.db:
+            result = Model.db.execute(
+                "UPDATE messages SET deleted = 1 WHERE owner = ? AND id = ? AND deleted = 0", (self.owner, self.id)
+            )
+
+        if result.rowcount > 0:
+            self.deleted = True
+            return True
+        return False
+
+    
